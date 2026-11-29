@@ -4,6 +4,23 @@ All notable changes to this project are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Fixed
+
+- **Queued prompts dripped out one-per-settle during an upstream outage.**
+  `agent_settled` carries only `{ aborted }` in pi core, so an error-settle was
+  indistinguishable from a clean one and each released exactly one queued
+  message into the dead service — an outage read as "the model stopped talking,
+  then my queue started firing off by itself". The extension now stashes the
+  turn outcome from `agent_end` (`{ messages, willRetry }`, the only event that
+  carries it) and holds the queue while the upstream is degraded, showing
+  `⏳ holding N queued — upstream degraded (…)`. A single probe is released on a
+  backed-off cadence (`holdRetry` → `holdRetryMax`) so input can never strand,
+  and a clean settle drains everything immediately. A user abort is not treated
+  as degradation. Opt out with `"agentSteer": { "holdOnError": false }`.
+  Covered by `test/hold-on-degraded.mts` (5 cases).
+
 ## 0.3.6
 
 ### Added

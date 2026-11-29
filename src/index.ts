@@ -62,6 +62,27 @@ interface SteerCfg {
      *  own completion notice (coalesced ~coalesceMs after the status flip)
      *  reaches the agent FIRST. Same reasoning as ralph-loop's --job-grace. */
     jobDoneGraceMs: number;
+    /** Hold the queue when a turn ends in an upstream/provider error instead
+     *  of releasing one queued prompt per settle. ON by default; disable with
+     *  "agentSteer": { "holdOnError": false }. */
+    holdOnDegraded: boolean;
+    /** First probe delay while degraded, and the base for the 2^n backoff. */
+    holdRetryMs: number;
+    /** Cap for the probe backoff while an outage persists. */
+    holdRetryMaxMs: number;
+}
+
+/** Why the queue is being held, and when to probe again. */
+interface DegradedState {
+    active: boolean;
+    /** Core said it will retry this turn itself (`agent_end.willRetry`). */
+    willRetry: boolean;
+    /** Short human reason shown in the status line. */
+    reason: string;
+    /** Next wall-clock at which a single probe delivery is allowed. */
+    probeNextAt: number;
+    /** Current probe cadence (doubles per hold, resets on a clean settle). */
+    probeDelayMs: number;
 }
 
 function parseDur(v: unknown): number | undefined {
@@ -80,7 +101,13 @@ function parseDur(v: unknown): number | undefined {
 }
 
 function loadSteerSettings(cwd: string): SteerCfg {
-    const cfg: SteerCfg = { promptWhenIdleWithBg: true, jobDoneGraceMs: 1000 };
+    const cfg: SteerCfg = {
+        promptWhenIdleWithBg: true,
+        jobDoneGraceMs: 1000,
+        holdOnDegraded: true,
+        holdRetryMs: 3000,
+        holdRetryMaxMs: 30000,
+    };
     const read = (p: string): Record<string, unknown> => {
         try {
             return JSON.parse(readFileSync(p, "utf8"));
@@ -96,6 +123,12 @@ function loadSteerSettings(cwd: string): SteerCfg {
     if (typeof s.promptWhenIdleWithBg === "boolean") cfg.promptWhenIdleWithBg = s.promptWhenIdleWithBg;
     const grace = parseDur(s.jobDoneGrace);
     if (grace !== undefined) cfg.jobDoneGraceMs = grace;
+    if (typeof s.holdOnError === "boolean") cfg.holdOnDegraded = s.holdOnError;
+    const holdRetry = parseDur(s.holdRetry);
+    if (holdRetry !== undefined && holdRetry > 0) cfg.holdRetryMs = holdRetry;
+    const holdRetryMax = parseDur(s.holdRetryMax);
+    if (holdRetryMax !== undefined && holdRetryMax > 0) cfg.holdRetryMaxMs = holdRetryMax;
+    if (cfg.holdRetryMaxMs < cfg.holdRetryMs) cfg.holdRetryMaxMs = cfg.holdRetryMs;
     return cfg;
 }
 
@@ -109,10 +142,43 @@ export default function steerExtension(pi: ExtensionAPI): void {
      *  bg-jobs' coalesced completion notice lands before our message. */
     let lastBgDrainAt = 0;
     let compacting = false;
-    let cfg: SteerCfg = { promptWhenIdleWithBg: true, jobDoneGraceMs: 1000 };
+    let cfg: SteerCfg = {
+        promptWhenIdleWithBg: true,
+        jobDoneGraceMs: 1000,
+        holdOnDegraded: true,
+        holdRetryMs: 3000,
+        holdRetryMaxMs: 30000,
+    };
     let lastCtx: ExtensionContext | undefined;
     let flushTimer: NodeJS.Timeout | undefined;
     let sendFailures = 0;
+
+    /** Outcome of the most recent `agent_end`. NOTE: `agent_settled` carries
+     *  only `{ aborted }` (AgentSessionEvent in pi core), so the turn's
+     *  `stopReason` and core's own retry verdict are observable ONLY on
+     *  `agent_end` — which is why we stash them here and consult the stash in
+     *  the settle handler. Without it an error-settle is indistinguishable
+     *  from a clean one and the queue drips one item per failed turn.
+     *  `willRetry` is core's verdict (_willRetryAfterAgentEnd: enabled &&
+     *  _retryAttempt < maxRetries && _isRetryableError) — reusing it avoids
+     *  re-implementing pi-ai's classifier, which also has to keep terminal
+     *  errors (insufficient_quota, auth) failing fast. */
+    const degraded: DegradedState = {
+        active: false,
+        willRetry: false,
+        reason: "",
+        probeNextAt: 0,
+        probeDelayMs: 0,
+    };
+
+    /** Clean up hold state (called on a clean settle and on session start). */
+    function clearDegraded(): void {
+        degraded.active = false;
+        degraded.willRetry = false;
+        degraded.reason = "";
+        degraded.probeNextAt = 0;
+        degraded.probeDelayMs = 0;
+    }
 
     const isCompactionError = (err: unknown): boolean => /compact/i.test(String(err));
 
@@ -124,6 +190,15 @@ export default function steerExtension(pi: ExtensionAPI): void {
                 return;
             }
             const waitIdle = queue.some((m) => m.mode === "waitidle" && bgRunning > 0);
+            if (degraded.active) {
+                const inMs = Math.max(0, degraded.probeNextAt - Date.now());
+                lastCtx.ui.setStatus(
+                    STATUS_KEY,
+                    `⏳ holding ${queue.length} queued — upstream degraded (${degraded.reason}; ` +
+                        `retrying in ${Math.ceil(inMs / 1000)}s) — /unqueue`
+                );
+                return;
+            }
             lastCtx.ui.setStatus(
                 STATUS_KEY,
                 `⏳ ${queue.length} queued${waitIdle ? " (waiting for bg jobs)" : ""} — /unqueue`
@@ -169,6 +244,29 @@ export default function steerExtension(pi: ExtensionAPI): void {
             // swallowed by a session switch), so queued items can strand.
             armFlush(2000);
             return;
+        }
+        // ── Degraded-upstream hold (the 5xx-storm fix) ──────────────────────
+        // During an outage every settle looked "clean enough to flush", so each
+        // one released exactly ONE queued prompt into the dead service. To the
+        // user the queue appeared to fire off item-by-item between turns that
+        // ended in an error. Hold instead, and let a single probe through on an
+        // exponentially backed-off cadence: bounded traffic during an outage,
+        // and no permanently stranded input.
+        if (cfg.holdOnDegraded && degraded.active) {
+            const now = Date.now();
+            if (now < degraded.probeNextAt) {
+                updateStatus();
+                armFlush(Math.max(200, Math.min(2000, degraded.probeNextAt - now)));
+                return;
+            }
+            // This settle ends the hold for one delivery; the next agent_end
+            // re-evaluates and re-arms with a doubled probe delay if it fails.
+            degraded.probeDelayMs = Math.min(
+                cfg.holdRetryMaxMs,
+                (degraded.probeDelayMs || cfg.holdRetryMs) * 2
+            );
+            degraded.probeNextAt = now + degraded.probeDelayMs;
+            degraded.active = false;
         }
         // Don't deliver while pi's own queue has pending messages — the send
         // would race them (and pi may reject); re-check shortly.
@@ -318,6 +416,7 @@ export default function steerExtension(pi: ExtensionAPI): void {
         lastCtx = ctx;
         compacting = false;
         lastBgDrainAt = 0;
+        clearDegraded();
         cfg = loadSteerSettings(ctx.cwd);
         // Fresh snapshot in case jobs finished while we weren't listening.
         try {
@@ -332,12 +431,57 @@ export default function steerExtension(pi: ExtensionAPI): void {
         lastCtx = ctx;
     });
 
+    // The ONLY event carrying the turn's outcome: { messages, willRetry }.
+    // It fires before agent_settled for the same run, so the settle handler
+    // below always sees this run's verdict.
+    pi.on("agent_end", async (event) => {
+        const ev = event as unknown as { willRetry?: boolean; messages?: unknown[] };
+        let stopReason: string | undefined;
+        let errorMessage: string | undefined;
+        const msgs = Array.isArray(ev.messages) ? ev.messages : [];
+        for (let i = msgs.length - 1; i >= 0; i--) {
+            const m = msgs[i] as { role?: string; stopReason?: string; errorMessage?: string } | undefined;
+            if (m && m.role === "assistant") {
+                stopReason = m.stopReason;
+                errorMessage = m.errorMessage;
+                break;
+            }
+        }
+        const willRetry = !!ev.willRetry;
+        // "aborted" is the user pressing Ctrl+C — the queue must NOT be held
+        // for that. Only a model/provider error is degradation.
+        const errored = stopReason === "error";
+        if (cfg.holdOnDegraded && (willRetry || errored)) {
+            const detail = (errorMessage || "").split("\n")[0].trim().slice(0, 90);
+            degraded.active = true;
+            degraded.willRetry = willRetry;
+            degraded.reason = willRetry
+                ? `retrying: ${detail || "transient upstream error"}`
+                : `upstream error: ${detail || "unknown"}`;
+            if (!degraded.probeNextAt || degraded.probeNextAt <= Date.now()) {
+                degraded.probeDelayMs = degraded.probeDelayMs || cfg.holdRetryMs;
+                degraded.probeNextAt = Date.now() + degraded.probeDelayMs;
+            }
+        } else {
+            clearDegraded();
+        }
+    });
+
     pi.on("agent_settled", async (_event, ctx) => {
         lastCtx = ctx;
+        // No stopReason on this event (it carries only { aborted }) — the hold
+        // decision lives in flushOnce and is keyed off the agent_end stash.
+        // An aborted turn arrives here already cleared by agent_end (its
+        // stopReason is "aborted", not "error"), so Ctrl+C never strands input.
         // Steer items never consumed at a boundary (agent stopped outright)
         // deliver as NORMAL sends here via flushOnce (steer included in its
-        // predicate) — re-steering at idle makes no sense.
-        if (queue.length > 0) armFlush(250);
+        // predicate) — re-steering at idle makes no sense. flushOnce itself
+        // enforces the degraded hold; paint it immediately so the user sees WHY
+        // nothing is arriving instead of waiting for the first watchdog tick.
+        if (queue.length > 0) {
+            if (degraded.active) updateStatus();
+            armFlush(degraded.active ? 1000 : 250);
+        }
     });
 
     // Tool boundaries: the last-moment for a steer to still be consumed

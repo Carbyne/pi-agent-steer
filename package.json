@@ -30,7 +30,8 @@
     "CHANGELOG.md"
   ],
   "scripts": {
-    "typecheck": "tsc -p tsconfig.json"
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "node --experimental-transform-types --no-warnings --test test/*.mts"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",

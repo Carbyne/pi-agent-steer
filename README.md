@@ -53,6 +53,24 @@ all jobs are idle.
    `session_compact_failed`, parks everything in the extension queue during compaction, and drains it
    when the session settles. `/steer` during compaction degrades gracefully to queueing.
 
+4. **Degradation-aware hold (no drip during outages).** pi's `agent_settled` event carries only
+   `{ aborted }` — the turn's `stopReason` and core's own retry verdict are available **only** on
+   `agent_end` (`{ messages, willRetry }`). Without them, every error-settle looked like a clean
+   idle transition and released exactly ONE queued message into the dead upstream: during a 5xx /
+   DNS / gateway-restart storm the queue appeared to fire off item-by-item between turns that had
+   silently failed. The queue is now **held** while the upstream is degraded — the status line says
+   so (`⏳ holding 3 queued — upstream degraded (retrying: 503 …); retrying in 4s`) — and a single
+   probe is let through on a backed-off cadence so input can never strand. A user abort
+   (`stopReason: "aborted"`) is not degradation and drains normally.
+
+   ```jsonc
+   "agentSteer": {
+     "holdOnError": true,    // false → old per-settle flush behaviour
+     "holdRetry": "3s",      // first probe delay (doubles per hold)
+     "holdRetryMax": "30s"   // cap on the probe cadence during a long outage
+   }
+   ```
+
 ## Commands
 
 - `/interrupt <text>` — abort the current response and send `<text>` as the next turn (partial kept in context; degrades to queueing during compaction)
